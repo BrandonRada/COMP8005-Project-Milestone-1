@@ -19,6 +19,7 @@
 
 #define HASH_SETTING "$6$rounds=5000$comp8005$"
 //#define MAX_PASSWORD_LEN 127
+#define MAX_CHECKPOINT_PATH 1024
 
 typedef struct {
     int port;
@@ -27,6 +28,9 @@ typedef struct {
     int timeout_ms;
     int worker_count;
     int show_adaptive_lease;
+    
+    char checkpoint_path[MAX_CHECKPOINT_PATH];
+    int checkpoint_ms;
 } ControllerConfig;
 
 typedef enum {
@@ -50,6 +54,9 @@ typedef struct {
 	uint64_t assigned_at_ms;
 	
 	int assignment_attempt;
+	
+	char result_status[32];
+	char result_candidate[MAX_PASSWORD_LEN + 1];
 } TaskInfo;
 
 #define LEASE_MIN_MS       2000ULL
@@ -89,8 +96,10 @@ static void usage(const char *program) {
         	"  --charset-file <path>      ordered charset file\n"
         	"  --timeout-ms <ms>          heartbeat timeout\n"
         	"  --workers <count>          number of Workers\n"
+        	"  --checkpoint <path>        checkpoint output file\n"
+        	"  --checkpoint-ms <ms>       checkpoint interval in ms\n"
         	"  --help                     show this help\n"
-        	"  --show-adaptive-lease     Show adaptive lease calculations\n",
+        	"  --show-adaptive-lease      show adaptive lease calculations\n",
         	program
 	);
 }
@@ -185,6 +194,43 @@ static int parse_args(int argc, char *argv[], ControllerConfig *cfg) {
 			continue;
 		}
 		
+		if (strcmp(argv[i], "--checkpoint") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+				fprintf(stderr, "--checkpoint required\n");
+				return -1;
+			}
+			
+			if (strlen(argv[i + 1]) >= sizeof(cfg->checkpoint_path)) {
+				fprintf(stderr, "Checkpoint path is too long\n");
+				return -1;
+			}
+			
+			strncpy(cfg->checkpoint_path, argv[++i], sizeof(cfg->checkpoint_path) - 1);
+			
+			cfg->checkpoint_path[sizeof(cfg->checkpoint_path) - 1] = '\0';
+			continue;
+		}
+		
+		if (strcmp(argv[i], "--checkpoint-ms") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "--checkpoint-ms required\n");
+				return -1;
+			}
+			
+			char *endptr;
+			errno = 0;
+			
+			long interval = strtol(argv[++i], &endptr, 10);
+			
+			if (errno != 0 || endptr == argv[i] || *endptr != '\0' || interval <= 0 || interval > INT_MAX) {
+				fprintf(stderr, "Invalid checkpoint interval\n");
+				return -1;
+			}
+			
+			cfg->checkpoint_ms = (int)interval;
+			continue;
+		}
+		
 		fprintf(stderr, "Unknown option: %s\n", argv[i]);
 		return -1;
 	}
@@ -211,6 +257,11 @@ static int parse_args(int argc, char *argv[], ControllerConfig *cfg) {
 	
 	if (cfg->worker_count <= 0) {
 		fprintf(stderr, "Missing or invalid --workers\n");
+		return -1;
+	}
+	
+	if ((cfg->checkpoint_path[0] == '\0') != (cfg->checkpoint_ms == 0)) {
+		fprintf(stderr, "--checkpoint and --checkpoint-ms must be provided together\n");
 		return -1;
 	}
 	return 0;
@@ -746,7 +797,147 @@ static uint64_t calculate_lease_duration(const TaskInfo *task, const LeaseHistor
 	return lease_duration;
 }
 
+// Saves task table as a snapshot as JSON 
+static void write_json_string(FILE *fp, const char *value){
+	fputc('"', fp);
+	
+	if (value != NULL) {
+		for (const unsigned char *p = (const unsigned char *)value; *p != '\0'; ++p) {
+			switch (*p) {
+				case '"':
+					fputs("\\\"", fp);
+					break;
+				case '\\':
+					fputs("\\\\", fp);
+					break;
+				case '\n':
+					fputs("\\n", fp);
+					break;
+				case '\r':
+					fputs("\\r", fp);
+					break;
+				case '\t':
+					fputs("\\t", fp);
+					break;
+				default:
+					if (*p < 0x20) {
+						fprintf(fp, "\\u%04x", *p);
+					} else {
+						fputc(*p, fp);
+					}
+					break;
+			}
+			
+		}	
+	}
+	fputc('"', fp);
+}
 
+// Checpoint writing function
+static int write_checkpoint(const char *path, const TaskInfo *tasks, size_t task_count, uint64_t *generation) {
+	if (path == NULL || tasks == NULL || generation == NULL) {
+		return -1;
+	}
+	
+	FILE *fp = fopen(path, "w");
+	if (fp == NULL) {
+		perror("fopen checkpoint");
+		return -1;
+	}
+	
+	size_t pending = 0;
+	size_t leased = 0;
+	size_t complete = 0;
+	
+	// Count tasks by their current state
+	for (size_t i = 0; i < task_count; ++i) {
+		switch (tasks[i].state) {
+			case TASK_PENDING:
+				pending++;
+				break;
+			case TASK_LEASED:
+				leased++;
+				break;
+			case TASK_COMPLETE:
+				complete++;
+				break;
+		}
+	}
+	uint64_t next_generation = *generation + 1;
+	
+	fprintf(fp, "{\n");
+	fprintf(fp, "  \"generation\": %" PRIu64 ",\n", next_generation);
+	fprintf(fp, "  \"created_at_ms\": %" PRIu64 ",\n", now_ms());
+	
+	fprintf(fp, "  \"task_counts\": {\n");
+	fprintf(fp, "    \"pending\": %zu,\n", pending);
+	fprintf(fp, "    \"leased\": %zu,\n", leased);
+	fprintf(fp, "    \"complete\": %zu,\n", complete);
+	fprintf(fp, "    \"total\": %zu\n", task_count);
+	fprintf(fp, "  },\n");
+	
+	fprintf(fp, "  \"tasks\": [\n");
+	
+	for (size_t i = 0; i < task_count; ++i) {
+		const TaskInfo *task = &tasks[i];
+		
+		fprintf(fp, "    {\n");
+		fprintf(fp, "      \"task_id\": %d,\n", task->task_id);
+		fprintf(fp, "      \"start_index\": %" PRIu64 ",\n", task->start_index);
+		fprintf(fp, "      \"end_index\": %" PRIu64 ",\n", task->end_index);
+		fprintf(fp, "      \"state\": ");
+		write_json_string(fp, task_state_name(task->state));
+		fprintf(fp, ",\n");
+		
+		fprintf(fp, "      \"worker_id\": ");
+		write_json_string(fp, task->worker_id);
+		fprintf(fp, ",\n");
+		
+		fprintf(fp, "      \"lease_id\": ");
+		write_json_string(fp, task->lease_id);
+		fprintf(fp, ",\n");
+		
+		fprintf(fp, "      \"assignment_attempt\": %d,\n", task->assignment_attempt);
+		
+		fprintf(fp, "      \"result_status\": ");
+		write_json_string(fp, task->result_status);
+		fprintf(fp, ",\n");
+		
+		fprintf(fp, "      \"result_candidate\": ");
+		write_json_string(fp, task->result_candidate);
+		fprintf(fp, "\n");
+		
+		fprintf(fp, "    }%s\n", (i + 1 < task_count) ? "," : "");
+	}
+	
+	fprintf(fp, "  ]\n");
+	fprintf(fp, "}\n");
+	
+	int write_error = ferror(fp);
+	if (fclose(fp) != 0) {
+		write_error = 1;
+	}
+	
+	if (write_error) {
+		fprintf(stderr, "Failed to write checkpoint: %s\n", path);
+		return -1;
+	}
+	
+	*generation = next_generation;
+	
+	printf(
+		"event=CHECKPOINT_WRITTEN generation=%" PRIu64
+		" pending=%zu leased=%zu complete=%zu total=%zu path=%s\n",
+		*generation,
+		pending,
+		leased,
+		complete,
+		task_count,
+		path
+	);
+	
+	return 0;
+}
 
 int main(int argc, char *argv[]) {
 	signal(SIGPIPE, SIG_IGN);
@@ -851,11 +1042,25 @@ int main(int argc, char *argv[]) {
 	assign_available_tasks(workers, cfg.worker_count, tasks, task_count, target_hash, &lease_history, cfg.show_adaptive_lease);
 	
 	uint64_t sequence = 1;
+	
+	// Checkpoint values
+	uint64_t checkpoint_generation = 0;
+	uint64_t last_checkpoint_ms = now_ms();
 
 	// Main worker scheduling loop
 	while (!all_tasks_complete(tasks, task_count)) {
 	
 		int active_workers = 0;
+		
+		if (cfg.checkpoint_ms > 0) {
+			uint64_t current_checkpoint_ms = now_ms();
+			
+			if (current_checkpoint_ms - last_checkpoint_ms >= (uint64_t)cfg.checkpoint_ms) {
+				if (write_checkpoint(cfg.checkpoint_path, tasks, task_count, &checkpoint_generation) == 0) {
+					last_checkpoint_ms = current_checkpoint_ms;
+				}
+			}
+		}
 		
 		for (int i = 0; i < cfg.worker_count; ++i) {
 			pfds[i].fd = workers[i].fd;
@@ -1165,6 +1370,18 @@ int main(int argc, char *argv[]) {
 				
 				if (accepted) {
 					uint64_t completed_at = now_ms();
+					
+					// Preserve the accepted result for future checkpoints
+					strncpy(task->result_status, status, sizeof(task->result_status) - 1);
+					task->result_status[sizeof(task->result_status) - 1] = '\0';
+					
+					if (strcmp(status, "FOUND") == 0) {
+						strncpy(task->result_candidate, candidate, sizeof(task->result_candidate) - 1);
+						task->result_candidate[sizeof(task->result_candidate) - 1] = '\0';
+					} else {
+						task->result_candidate[0] = '\0';
+					}
+					
 					uint64_t elapsed_ms = completed_at - task->assigned_at_ms;
 					
 					uint64_t candidate_count =task->end_index - task->start_index + 1;
@@ -1262,7 +1479,6 @@ int main(int argc, char *argv[]) {
 					worker->last_seen_ms = now_ms();
 				}
 				
-				
 				continue;
 			}
 			fprintf(stderr, "Unknown protocol message: %s", line);		
@@ -1272,6 +1488,10 @@ int main(int argc, char *argv[]) {
 		//if (!password_found) {
 			assign_available_tasks(workers, cfg.worker_count, tasks, task_count, target_hash, &lease_history, cfg.show_adaptive_lease);
 		//}
+	}
+	
+	if (cfg.checkpoint_ms > 0) {
+		write_checkpoint(cfg.checkpoint_path, tasks, task_count, &checkpoint_generation);
 	}
 	
 	if (all_tasks_complete(tasks, task_count)) {

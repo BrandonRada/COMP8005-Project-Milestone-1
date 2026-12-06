@@ -1,0 +1,56 @@
+{
+  "generation": 24,
+  "created_at_ms": 11628180,
+  "task_counts": {
+    "pending": 0,
+    "leased": 0,
+    "complete": 4,
+    "total": 4
+  },
+  "tasks": [
+    {
+      "task_id": 1,
+      "start_index": 0,
+      "end_index": 1763,
+      "state": "COMPLETE",
+      "worker_id": "900",
+      "lease_id": "T1-A1-11622757",
+      "assignment_attempt": 1,
+      "result_status": "NOT_FOUND",
+      "result_candidate": ""
+    },
+    {
+      "task_id": 2,
+      "start_index": 1764,
+      "end_index": 3527,
+      "state": "COMPLETE",
+      "worker_id": "900",
+      "lease_id": "T2-A1-11624046",
+      "assignment_attempt": 1,
+      "result_status": "NOT_FOUND",
+      "result_candidate": ""
+    },
+    {
+      "task_id": 3,
+      "start_index": 3528,
+      "end_index": 5291,
+      "state": "COMPLETE",
+      "worker_id": "900",
+      "lease_id": "T3-A1-11625393",
+      "assignment_attempt": 1,
+      "result_status": "FOUND",
+      "result_candidate": "!!"
+    },
+    {
+      "task_id": 4,
+      "start_index": 5292,
+      "end_index": 7055,
+      "state": "COMPLETE",
+      "worker_id": "900",
+      "lease_id": "T4-A1-11626833",
+      "assignment_attempt": 1,
+      "result_status": "NOT_FOUND",
+      "result_candidate": ""
+    }
+  ]
+}

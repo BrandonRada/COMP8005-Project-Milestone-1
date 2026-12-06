@@ -27,7 +27,7 @@ make clean
 Open two terminals
 EXAMPLE:
 In the first, start the controller:
-./controller --port 9000 --password '!!' --charset-file safe-charset.txt --timeout-ms 1000 --workers 2
+./controller --port 9000 --password '!!' --charset-file safe-charset.txt --timeout-ms 1000 --workers 2 
 
 In the second, start the worker:
 ./worker --host 127.0.0.1 --port 9000 --id 900 --heartbeat-ms 100 --threads 1
@@ -42,6 +42,11 @@ Controller:
 Worker:
 --test-exit-after-assign  	Exit after receiving an assignment (testing)
 --test-duplicate-result  	Send the first accepted result twice (testing)
+
+Checkpoints:
+./controller --port 9000 --password '!!' --charset-file safe-charset.txt --timeout-ms 1000 --workers 1 --checkpoint checkpoint-files/test-checkpoint.json --checkpoint-ms 200
+
+./worker --host 127.0.0.1 --port 9000 --id 900 --heartbeat-ms 100 --threads 1
 
 You will see several messages inside both terminals.
 In order to more consistantly see heartbeat messages, make the --heartbeat-ms setting shorter (ex. 100).
